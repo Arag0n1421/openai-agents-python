@@ -92,6 +92,7 @@ from .function_schema import (
 )
 from .logger import log_tool_action_warning, logger
 from .run_context import RunContextWrapper
+from .run_internal.run_cancellation import _await_timed_agent_tool, _current_owner, _Owner
 from .strict_schema import _copy_json_schema, ensure_strict_json_schema
 from .tool_context import ToolContext
 from .tool_guardrails import ToolInputGuardrail, ToolOutputGuardrail
@@ -2137,6 +2138,12 @@ async def maybe_invoke_function_tool_failure_error_function(
     if failure_error_function is None:
         return None
 
+    if function_tool._is_agent_tool and (owner := _current_owner()) is not None:
+        await owner.drain_children()
+        # A stop during teardown must not start recovery for an earlier failure.
+        if owner.cancelled:
+            return None
+
     formatter_error = _coerce_tool_error_for_failure_error_function(error)
     result = failure_error_function(context, formatter_error)
     if inspect.isawaitable(result):
@@ -2315,23 +2322,44 @@ async def _invoke_function_tool_with_metadata(
     function_tool: FunctionTool,
     context: ToolContext[Any],
     arguments: str,
+    owner: _Owner | None = None,
+    is_cancelled: Callable[[], bool] | None = None,
 ) -> _FunctionToolInvocationResult:
     """Invoke a function tool and identify default SDK-generated timeout outputs."""
     _consume_function_tool_default_failure(context)
     invoke_context = _get_function_tool_invoke_context(function_tool, context)
     timeout_seconds = function_tool.timeout_seconds
+
+    def invoke() -> Awaitable[Any]:
+        return function_tool.on_invoke_tool(cast(Any, invoke_context), arguments)
+
     if timeout_seconds is None:
-        output = await function_tool.on_invoke_tool(cast(Any, invoke_context), arguments)
+        output = await invoke()
         return _FunctionToolInvocationResult(
             output,
             is_sdk_generated_error=_consume_function_tool_default_failure(context),
         )
 
-    tool_task: asyncio.Future[Any] = asyncio.ensure_future(
-        function_tool.on_invoke_tool(cast(Any, invoke_context), arguments)
-    )
+    async def invoke_if_active() -> Any:
+        # A timed function tool starts in a separate task after the initial dispatch check.
+        if is_cancelled is not None and is_cancelled():
+            raise asyncio.CancelledError
+        return await invoke()
+
+    deadline_owner = _Owner() if owner is not None else None
+    pending: Awaitable[Any]
+    if deadline_owner is not None:
+        pending = deadline_owner.run(invoke, owner)
+    elif is_cancelled is not None:
+        pending = invoke_if_active()
+    else:
+        pending = invoke()
+    tool_task: asyncio.Future[Any] = asyncio.ensure_future(pending)
     try:
-        output = await asyncio.wait_for(tool_task, timeout=timeout_seconds)
+        if deadline_owner is not None:
+            output = await _await_timed_agent_tool(deadline_owner, tool_task, timeout_seconds)
+        else:
+            output = await asyncio.wait_for(tool_task, timeout=timeout_seconds)
         return _FunctionToolInvocationResult(
             output,
             is_sdk_generated_error=_consume_function_tool_default_failure(context),

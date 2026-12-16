@@ -16,6 +16,7 @@ from ..agent import Agent
 from ..exceptions import _raise_data_redacted_error
 from ..run_config import SandboxArchiveLimits, SandboxConcurrencyLimits, SandboxRunConfig
 from ..run_context import TContext
+from ..run_internal.run_cancellation import _cleanup_phase, _owner_cancelled
 from ..run_state import RunState
 from ..tracing import custom_span, get_current_trace
 from ._mount_security import (
@@ -86,33 +87,31 @@ class _SandboxSessionResources:
 
             cleanup_error: BaseException | None = None
             try:
-                await self._session.run_pre_stop_hooks()
-            except BaseException as exc:  # pragma: no cover
+                with _cleanup_phase("persisting"):
+                    await self._session.run_pre_stop_hooks()
+                    if not self._session._pre_stop_hooks_failed and not _owner_cancelled():
+                        await self._session.stop()
+            except BaseException as exc:
                 cleanup_error = exc
-            if cleanup_error is None and not self._session._pre_stop_hooks_failed:
+            with _cleanup_phase("protected"):
                 try:
-                    await self._session.stop()
-                except BaseException as exc:  # pragma: no cover
-                    if cleanup_error is None:
-                        cleanup_error = exc
-            try:
-                await self._session.shutdown()
-            except BaseException as exc:  # pragma: no cover
-                if cleanup_error is None:
-                    cleanup_error = exc
-            finally:
-                try:
-                    if self._client is not None and isinstance(self._session, SandboxSession):
-                        await self._client.delete(self._session)
+                    await self._session.shutdown()
                 except BaseException as exc:  # pragma: no cover
                     if cleanup_error is None:
                         cleanup_error = exc
                 finally:
                     try:
-                        await self._session._aclose_dependencies()
+                        if self._client is not None and isinstance(self._session, SandboxSession):
+                            await self._client.delete(self._session)
                     except BaseException as exc:  # pragma: no cover
                         if cleanup_error is None:
                             cleanup_error = exc
+                    finally:
+                        try:
+                            await self._session._aclose_dependencies()
+                        except BaseException as exc:  # pragma: no cover
+                            if cleanup_error is None:
+                                cleanup_error = exc
             if cleanup_error is not None:
                 raise cleanup_error
 

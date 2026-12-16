@@ -13,6 +13,7 @@ import inspect
 import json
 from collections import deque
 from collections.abc import Awaitable, Callable, Mapping, Sequence
+from contextlib import nullcontext
 from typing import TYPE_CHECKING, Any, Literal, TypeVar, cast
 
 from openai.types.responses import ResponseFunctionToolCall
@@ -50,14 +51,18 @@ from ..agent_tool_state import (
 )
 from ..editor import ApplyPatchOperation, ApplyPatchResult
 from ..exceptions import (
+    _DATA_REDACTED_ERROR_MESSAGE,
     AgentsException,
     InputGuardrailTripwireTriggered,
     ModelBehaviorError,
     ToolInputGuardrailTripwireTriggered,
     ToolOutputGuardrailTripwireTriggered,
     UserError,
+    _detach_data_redacted_error_traceback,
+    _is_error_data_redacted,
     _mark_error_data_redacted,
     _mark_tool_local_cancellation,
+    _raise_data_redacted_error,
 )
 from ..items import (
     ItemHelpers,
@@ -122,6 +127,12 @@ from .items import (
     extract_mcp_request_id_from_run,
     function_rejection_item,
     function_tool_error_output,
+)
+from .run_cancellation import (
+    _agent_tool_invocation,
+    _cancel_owned_invocation,
+    _in_run_scope,
+    _tool_invocation_cancelled,
 )
 from .run_steps import ToolRunFunction
 from .tool_use_tracker import AgentToolUseTracker
@@ -260,13 +271,13 @@ def _consume_function_tool_task_result(
     if message is None:
         return
 
-    task.get_loop().call_exception_handler(
-        {
-            "message": message,
-            "exception": exc,
-            "task": task,
-        }
-    )
+    context: dict[str, Any] = {"message": message, "exception": exc}
+    if _is_error_data_redacted(exc):
+        # Task.result() can restore the original traceback even after we detach it.
+        _detach_data_redacted_error_traceback(exc)
+    else:
+        context["task"] = task
+    task.get_loop().call_exception_handler(context)
 
 
 def _get_function_tool_failure_priority(error: BaseException) -> int:
@@ -1647,6 +1658,10 @@ class _FunctionToolBatchExecutor:
         for task in tasks:
             if not task.done() and task not in self.teardown_cancelled_tasks:
                 self.teardown_cancelled_tasks.add(task)
+                # A child can resume before the shield waiter observes cancellation.
+                invoke_task = self.task_states[task].invoke_task
+                if invoke_task is not None:
+                    _cancel_owned_invocation(invoke_task)
                 task.cancel()
 
     async def _execute(
@@ -1924,6 +1939,10 @@ class _FunctionToolBatchExecutor:
                 )
                 if isinstance(e, AgentsException):
                     raise
+                if _is_error_data_redacted(e):
+                    error = UserError(_DATA_REDACTED_ERROR_MESSAGE)
+                    _mark_error_data_redacted(error)
+                    _raise_data_redacted_error(error)
                 raise UserError(f"Error running tool {func_tool.name}: {e}") from e
             finally:
                 tool_context._function_tool_arguments = None
@@ -2137,7 +2156,11 @@ class _FunctionToolBatchExecutor:
             )
         )
         task_state.invoke_task = invoke_task
-        return await self._await_invoke_task(outer_task=outer_task, invoke_task=invoke_task)
+        return await self._await_invoke_task(
+            outer_task=outer_task,
+            invoke_task=invoke_task,
+            scoped_agent_tool=func_tool._is_agent_tool and _in_run_scope(),
+        )
 
     def _should_run_pre_approval_tool_input_guardrails(self) -> bool:
         tool_execution = self.config.tool_execution
@@ -2157,46 +2180,57 @@ class _FunctionToolBatchExecutor:
     ) -> Any:
         bypass_output_schema = False
         raise_if_input_guardrail_rejected()
-        try:
-            invocation_result = await _invoke_function_tool_with_metadata(
-                function_tool=func_tool,
-                context=tool_context,
-                arguments=tool_call.arguments,
-            )
-            real_result = invocation_result.output
-            bypass_output_schema = invocation_result.is_sdk_generated_error
-        except asyncio.CancelledError as e:
-            if outer_task in self.teardown_cancelled_tasks:
-                raise
 
-            result = await maybe_invoke_function_tool_failure_error_function(
-                function_tool=func_tool,
-                context=tool_context,
-                error=e,
-            )
-            if result is None:
-                raise
+        def is_cancelled() -> bool:
+            return outer_task in self.teardown_cancelled_tasks or _tool_invocation_cancelled()
 
-            bypass_output_schema = _consume_function_tool_default_failure(
-                tool_context
-            ) and not _uses_programmatic_output_schema(func_tool, tool_call)
-
-            include_error_detail = (
-                self.config.trace_include_sensitive_data
-                and resolve_function_tool_failure_error_function(func_tool, tool_context)
-                is not default_tool_error_function
-            )
-            trace_error = get_trace_tool_error(
-                trace_include_sensitive_data=include_error_detail,
-                error_message=str(e) if include_error_detail else "",
-            )
-            _error_tracing.attach_error_to_current_span(
-                SpanError(
-                    message="Tool execution cancelled",
-                    data={"tool_name": func_tool.name, "error": trace_error},
+        # A queued tool can run before its cancelled waiter resumes.
+        scoped = _in_run_scope()
+        if scoped and is_cancelled():
+            raise asyncio.CancelledError
+        async with _agent_tool_invocation() if func_tool._is_agent_tool else nullcontext() as owner:
+            try:
+                invocation_result = await _invoke_function_tool_with_metadata(
+                    function_tool=func_tool,
+                    context=tool_context,
+                    arguments=tool_call.arguments,
+                    owner=owner,
+                    is_cancelled=is_cancelled if scoped else None,
                 )
-            )
-            real_result = result
+                real_result = invocation_result.output
+                bypass_output_schema = invocation_result.is_sdk_generated_error
+            except asyncio.CancelledError as e:
+                if is_cancelled():
+                    raise
+
+                result = await maybe_invoke_function_tool_failure_error_function(
+                    function_tool=func_tool,
+                    context=tool_context,
+                    error=e,
+                )
+                if result is None:
+                    raise
+
+                bypass_output_schema = _consume_function_tool_default_failure(
+                    tool_context
+                ) and not _uses_programmatic_output_schema(func_tool, tool_call)
+
+                include_error_detail = (
+                    self.config.trace_include_sensitive_data
+                    and resolve_function_tool_failure_error_function(func_tool, tool_context)
+                    is not default_tool_error_function
+                )
+                trace_error = get_trace_tool_error(
+                    trace_include_sensitive_data=include_error_detail,
+                    error_message=str(e) if include_error_detail else "",
+                )
+                _error_tracing.attach_error_to_current_span(
+                    SpanError(
+                        message="Tool execution cancelled",
+                        data={"tool_name": func_tool.name, "error": trace_error},
+                    )
+                )
+                real_result = result
 
         nested_run_result = peek_agent_tool_run_result(
             task_state.tool_run.tool_call,
@@ -2276,14 +2310,19 @@ class _FunctionToolBatchExecutor:
         *,
         outer_task: asyncio.Task[Any] | None,
         invoke_task: asyncio.Task[Any],
+        scoped_agent_tool: bool,
     ) -> Any:
         try:
+            if scoped_agent_tool:
+                # Python 3.14 can report a shielded task's late error before the SDK redacts it.
+                await asyncio.wait((invoke_task,))
+                return invoke_task.result()
             return await asyncio.shield(invoke_task)
         except asyncio.CancelledError as cancel_exc:
             sibling_failure_cancelled = (
                 outer_task is not None and outer_task in self.teardown_cancelled_tasks
             )
-            if not invoke_task.done():
+            if not invoke_task.done() and not _cancel_owned_invocation(invoke_task):
                 invoke_task.cancel()
             if sibling_failure_cancelled:
                 invoke_results = await asyncio.gather(invoke_task, return_exceptions=True)
