@@ -42,6 +42,14 @@ Do not bypass this state machine with path-local completion logic. New terminal 
 - `task.cancel()` is a request, not cleanup completion. Await cancelled tasks when their `finally` blocks, exceptions, or owned resources affect run correctness.
 - Keep lifecycle hooks aligned across both paths, especially model start/end, handoff, tool start/end, and final-output hooks.
 
+### A2A executor streaming and resource ownership
+
+`A2AExecutor` intentionally does not support Runner event streaming. It owns one fixed agent and calls `Runner.run()` inside the cooperative cancellation scope. Do not accept an arbitrary runner callback or a live `RunResultStreaming`. The executor cannot infer which application tasks it should stop and drain. Keep cancellation and teardown of SDK-owned runs in the Runner.
+
+A2A protocol streaming remains supported. The handler streams task status and complete artifacts. Resolve `with_publisher()` factories for prepared context and hooks before claiming an approval. Enable publication only during the run. Keep the publisher out of saved state and supply a fresh publisher on resume. A subscriber can observe `CANCELED` or `FAILED` before local cleanup finishes.
+
+Validate output modes and prepared options before consuming a decision. Only explicit retryable failures before a claim may keep an existing checkpoint available for retry. The application owns request serialization, authorization, atomic approval claims, revocation and all prepared resources. Tool callbacks and synchronous workers can outlive a canceled run. Pass a pool or factory and let each user acquire and release its own resource.
+
 ## Review Checklist
 
 1. Identify which turn and which agent own the behavior.
