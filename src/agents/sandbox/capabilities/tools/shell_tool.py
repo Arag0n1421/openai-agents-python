@@ -10,6 +10,7 @@ from typing import Any, ClassVar
 from pydantic import BaseModel, Field, ValidationError
 
 from ....run_context import RunContextWrapper
+from ....run_internal.run_cancellation import _raise_if_stopped
 from ....tool import FunctionTool
 from ...errors import (
     ExecTimeoutError,
@@ -247,6 +248,8 @@ class ExecCommandTool(FunctionTool):
                 except ExecTransportError as exc:
                     if args.tty or not _supports_transport_fallback(exc):
                         raise
+                    # The owner can select a stop while PTY startup is suspended.
+                    _raise_if_stopped()
                     output, exit_code, original_token_count = await _run_one_shot_exec(
                         session=self.session,
                         command=wrapped_command,

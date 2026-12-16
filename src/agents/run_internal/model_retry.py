@@ -37,6 +37,13 @@ from ..retry import (
 )
 from ..usage import RequestUsage, Usage
 from ..util._error_tracing import mark_model_timeout_task
+from .run_cancellation import (
+    _cancel_turn_task,
+    _create_callback_task,
+    _in_run_scope,
+    _start_if_active,
+    _stop_requested,
+)
 
 GetResponseCallable = Callable[[], Awaitable[ModelResponse]]
 GetStreamCallable = Callable[[], AsyncIterator[TResponseStreamEvent]]
@@ -248,14 +255,22 @@ async def _cancel_and_drain_model_attempt_task(
 ) -> BaseException | None:
     if timeout_error is not None:
         mark_model_timeout_task(task, timeout_error)
-    task.cancel()
+    _cancel_turn_task(task)
     if cancel_cleanup:
         # Give a cancelled model operation one event-loop turn to enter its owner-owned cleanup,
         # then interrupt a cooperative cleanup wait that must not outlive the SDK deadline.
         # Caller-owned cancellation and early consumer close do not opt into this second cancel.
-        await asyncio.sleep(0)
-        if not task.done():
-            task.cancel()
+        try:
+            await asyncio.sleep(0)
+        except asyncio.CancelledError:
+            if _in_run_scope():
+                await _await_cleanup_ignoring_cancellation(
+                    asyncio.create_task(_drain_model_attempt_task(task))
+                )
+            raise
+        # A parallel guardrail can delay delivery of the owner's cancellation to this task.
+        if not task.done() and not _stop_requested():
+            _cancel_turn_task(task)
     cleanup_task = asyncio.create_task(_drain_model_attempt_task(task))
     try:
         return await asyncio.shield(cleanup_task)
@@ -604,6 +619,14 @@ async def get_response_with_retry(
     has_hosted_mcp: bool = False,
     reported_usage: dict[int, Usage] | None = None,
 ) -> ModelResponse:
+    def attempt() -> Awaitable[ModelResponse]:
+        if not _in_run_scope():
+            return get_response()
+        if timeout is None:
+            return _start_if_active(get_response)
+        # The timed task must observe a stopped turn even when the run owner remains live.
+        return _create_callback_task(_start_if_active(get_response))
+
     request_attempt = 1
     policy_attempt = 1
     requires_explicit_retry = replay_unsafe_request or has_hosted_mcp
@@ -631,7 +654,7 @@ async def get_response_with_retry(
                 ),
                 websocket_pre_event_retries_disabled(disable_websocket_pre_event_retry),
             ):
-                response = await _await_model_attempt(get_response(), timeout)
+                response = await _await_model_attempt(attempt(), timeout)
             response.usage = apply_retry_attempt_usage(
                 response.usage, request_attempt - 1, reported_usage
             )
@@ -639,6 +662,9 @@ async def get_response_with_retry(
         except Exception as error:
             if isinstance(error, ModelBehaviorError) and error._terminal_usage is not None:
                 reported_usage[request_attempt] = error._terminal_usage
+            # Preserve the provider failure without starting recovery after a stop.
+            if _stop_requested():
+                raise
             if (
                 not requires_explicit_retry
                 and _is_conversation_locked_error(error)
@@ -688,7 +714,7 @@ async def get_response_with_retry(
                 previous_response_id=previous_response_id,
                 conversation_id=conversation_id,
             )
-            if not decision.retry:
+            if not decision.retry or _stop_requested():
                 raise
 
             logger.debug(

@@ -44,6 +44,11 @@ from ..logger import (
     logger,
 )
 from ..run_context import RunContextWrapper
+from ..run_internal.run_cancellation import (
+    _cancel_turn_task,
+    _create_callback_task,
+    _raise_if_stopped,
+)
 from ..tool import ToolErrorFunction
 from ..tool_guardrails import ToolInputGuardrail, ToolOutputGuardrail
 from ..util._types import MaybeAwaitable
@@ -1196,6 +1201,7 @@ class _MCPServerWithClientSession(MCPServer, abc.ABC):
 
         filtered_tools = []
         for tool, detached in zip(tools, _snapshot_tools(tools), strict=True):
+            _raise_if_stopped()
             try:
                 # Inspect a detached copy so a mutating filter cannot corrupt the cache.
                 result = tool_filter_func(filter_context, detached)
@@ -1634,6 +1640,7 @@ class _MCPServerWithClientSession(MCPServer, abc.ABC):
 
         async def fetch_page() -> ListToolsResult:
             nonlocal refresh_sequence
+            _raise_if_stopped()
             if cursor is not None:
                 return await session.list_tools(params=PaginatedRequestParams(cursor=cursor))
             # Order shared listings at the first wire request, after any wait for the lock.
@@ -1942,6 +1949,8 @@ class _MCPServerWithClientSession(MCPServer, abc.ABC):
             self._check_renewed_tool(
                 tool_name, arguments, None if self._cache_dirty else self._tools_list
             )
+        # Serialization and definition refresh can suspend any shared or isolated attempt.
+        _raise_if_stopped()
         if meta is None:
             return await session.call_tool(tool_name, arguments)
         return cast(
@@ -2994,7 +3003,7 @@ class MCPServerStreamableHttp(_MCPServerWithClientSession):
         retry: bool,
     ) -> tuple[CallToolResult, bool]:
         state = self._http_session
-        request_task = asyncio.create_task(
+        request_task = _create_callback_task(
             self._call_tool_with_shared_session(
                 state,
                 tool_name,
@@ -3002,7 +3011,7 @@ class MCPServerStreamableHttp(_MCPServerWithClientSession):
                 meta,
                 allow_isolated_retry=allow_isolated_retry,
                 retry=retry,
-            )
+            ),
         )
         try:
             return await self._wait_for_tool_request(request_task), False
@@ -3022,7 +3031,7 @@ class MCPServerStreamableHttp(_MCPServerWithClientSession):
         if isolated is not None and not MCP_V2:
             # A v1 transport failure can cancel its owning task. Keep the caller
             # outside that task so simultaneous external cancellation always wins.
-            return await self._wait_for_tool_request(asyncio.create_task(attempt)), True
+            return await self._wait_for_tool_request(_create_callback_task(attempt)), True
         return await attempt, True
 
     @staticmethod
@@ -3030,8 +3039,7 @@ class MCPServerStreamableHttp(_MCPServerWithClientSession):
         try:
             return await asyncio.shield(request_task)
         except asyncio.CancelledError:
-            if not request_task.done():
-                request_task.cancel()
+            _cancel_turn_task(request_task)
             try:
                 await request_task
             except BaseException:
@@ -3050,6 +3058,7 @@ class MCPServerStreamableHttp(_MCPServerWithClientSession):
     ) -> CallToolResult:
         if state is not None:
             state.check(self._http_session)
+        _raise_if_stopped()
         listing_tools = False
         exit_stack = AsyncExitStack()
         try:

@@ -167,6 +167,7 @@ from .model_retry import (
 )
 from .oai_conversation import OpenAIServerConversationTracker
 from .prompt_cache_key import PromptCacheKeyResolver, model_settings_with_prompt_cache_key
+from .run_cancellation import _raise_if_stopped, _start_if_active
 from .run_steps import (
     NextStepFinalOutput,
     NextStepHandoff,
@@ -3049,9 +3050,9 @@ async def run_single_turn(
             )
             context_wrapper._share_tool_state_with(agent_hook_context)
             await gather_with_cancel(
-                hooks.on_agent_start(agent_hook_context, public_agent),
+                _start_if_active(hooks.on_agent_start, agent_hook_context, public_agent),
                 (
-                    public_agent.hooks.on_start(agent_hook_context, public_agent)
+                    _start_if_active(public_agent.hooks.on_start, agent_hook_context, public_agent)
                     if public_agent.hooks is not None
                     else _coro.noop_coroutine()
                 ),
@@ -3061,8 +3062,8 @@ async def run_single_turn(
     all_tools = await initialize_computer_tools(tools=all_tools, context_wrapper=context_wrapper)
 
     system_prompt, prompt_config = await gather_with_cancel(
-        execution_agent.get_system_prompt(context_wrapper),
-        execution_agent.get_prompt(context_wrapper),
+        _start_if_active(execution_agent.get_system_prompt, context_wrapper),
+        _start_if_active(execution_agent.get_prompt, context_wrapper),
     )
 
     handoffs = await get_handoffs(execution_agent, context_wrapper)
@@ -3184,6 +3185,7 @@ async def get_new_response(
         input_items=input,
         system_instructions=system_prompt,
     )
+    _raise_if_stopped()
     model = get_model(execution_agent, run_config)
     tool_use_tracker.record_model(model)
     model_settings = get_model_settings(
@@ -3208,9 +3210,12 @@ async def get_new_response(
         server_conversation_tracker.mark_input_as_sent(filtered.input)
 
     await gather_with_cancel(
-        hooks.on_llm_start(context_wrapper, public_agent, filtered.instructions, filtered.input),
+        _start_if_active(
+            hooks.on_llm_start, context_wrapper, public_agent, filtered.instructions, filtered.input
+        ),
         (
-            public_agent.hooks.on_llm_start(
+            _start_if_active(
+                public_agent.hooks.on_llm_start,
                 context_wrapper,
                 public_agent,
                 filtered.instructions,

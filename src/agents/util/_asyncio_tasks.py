@@ -1,8 +1,15 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 from collections.abc import Awaitable, Callable
-from typing import Any, TypeVar, cast, overload
+from typing import Any, TypeVar, overload
+
+from ..run_internal.run_cancellation import (
+    _cancel_turn_task,
+    _create_callback_task,
+    _drain_cancelled_tasks,
+)
 
 T = TypeVar("T")
 T1 = TypeVar("T1")
@@ -115,7 +122,12 @@ async def gather_with_cancel(
     seconds to finish before cancelling again. Parent cancellation always cancels
     all unfinished children without waiting for that grace period.
     """
-    tasks = [asyncio.ensure_future(awaitable) for awaitable in awaitables]
+    tasks = [
+        _create_callback_task(awaitable)
+        if inspect.iscoroutine(awaitable)
+        else asyncio.ensure_future(awaitable)
+        for awaitable in awaitables
+    ]
     gather_future = asyncio.gather(*tasks)
     gather_future.add_done_callback(_consume_future_exception)
     child_failed = False
@@ -139,20 +151,19 @@ async def gather_with_cancel(
             if child_failed and cancelled_children is not None and task in cancelled_children:
                 owned_pending.append(task)
             else:
-                task.cancel()
+                _cancel_turn_task(task, sibling_failure=child_failed)
         if owned_pending:
             try:
                 _, pending = await asyncio.wait(owned_pending, timeout=cancelled_children_timeout)
             except BaseException:
                 # Unlike gather, wait does not forward parent cancellation to children.
                 for task in tasks:
-                    if not task.done():
-                        task.cancel()
-                await asyncio.gather(*tasks, return_exceptions=True)
+                    _cancel_turn_task(task)
+                await _drain_cancelled_tasks(*tasks)
                 raise
-            for task in cast(set[asyncio.Task[Any]], pending):
-                task.cancel()
-        await asyncio.gather(*tasks, return_exceptions=True)
+            for remaining in pending:
+                _cancel_turn_task(remaining)
+        await _drain_cancelled_tasks(*tasks)
         raise
 
 

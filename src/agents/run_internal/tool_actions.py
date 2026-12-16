@@ -44,6 +44,7 @@ from ..util._approvals import evaluate_needs_approval_setting
 from ..util._asyncio_tasks import gather_with_cancel
 from ..util._custom_data import maybe_extract_custom_data
 from .items import apply_patch_rejection_item, shell_rejection_item
+from .run_cancellation import _raise_if_stopped
 from .tool_execution import (
     coerce_apply_patch_operations,
     coerce_shell_call,
@@ -59,6 +60,7 @@ from .tool_execution import (
     resolve_approval_rejection_message,
     resolve_approval_status,
     run_native_tool_post_invoke,
+    run_tool_start_hooks,
     serialize_shell_output,
     truncate_shell_outputs,
     with_tool_function_span,
@@ -127,21 +129,18 @@ class ComputerAction:
                     cls._get_trace_input_payload(action.tool_call)
                 )
 
+            _raise_if_stopped()
             computer = await resolve_computer(
                 tool=action.computer_tool, run_context=context_wrapper
             )
             agent_hooks = agent.hooks
+            _raise_if_stopped()
             context_wrapper._mark_tool_invocation_executed(
                 action.tool_call,
                 tool_name=action.computer_tool.name,
             )
-            await gather_with_cancel(
-                hooks.on_tool_start(context_wrapper, agent, action.computer_tool),
-                (
-                    agent_hooks.on_tool_start(context_wrapper, agent, action.computer_tool)
-                    if agent_hooks is not None
-                    else _coro.noop_coroutine()
-                ),
+            await run_tool_start_hooks(
+                hooks, agent_hooks, context_wrapper, agent, action.computer_tool
             )
 
             try:
@@ -229,6 +228,7 @@ class ComputerAction:
         """Execute computer actions (sync or async drivers) and return the final screenshot."""
 
         async def maybe_call(method_name: str, *args: Any, **kwargs: Any) -> Any:
+            _raise_if_stopped()
             method = getattr(computer, method_name, None)
             if method is None or not callable(method):
                 raise ModelBehaviorError(f"Computer driver missing method {method_name}")
@@ -415,19 +415,16 @@ class LocalShellAction:
     ) -> RunItem:
         """Run a local shell tool call and wrap the result as a ToolCallOutputItem."""
         agent_hooks = agent.hooks
+        _raise_if_stopped()
         context_wrapper._mark_tool_invocation_executed(
             call.tool_call,
             tool_name=call.local_shell_tool.name,
         )
-        await gather_with_cancel(
-            hooks.on_tool_start(context_wrapper, agent, call.local_shell_tool),
-            (
-                agent_hooks.on_tool_start(context_wrapper, agent, call.local_shell_tool)
-                if agent_hooks is not None
-                else _coro.noop_coroutine()
-            ),
+        await run_tool_start_hooks(
+            hooks, agent_hooks, context_wrapper, agent, call.local_shell_tool
         )
 
+        _raise_if_stopped()
         request = LocalShellCommandRequest(
             ctx_wrapper=context_wrapper,
             data=call.tool_call,
@@ -501,6 +498,7 @@ class ShellAction:
                 current_invocation=current_item,
             )
             if approval_status is None:
+                _raise_if_stopped()
                 needs_approval_result = await evaluate_needs_approval_setting(
                     shell_tool.needs_approval,
                     context_wrapper,
@@ -547,20 +545,15 @@ class ShellAction:
 
             if call._validate_binding is not None:
                 call._validate_binding()
+            _raise_if_stopped()
             context_wrapper._mark_tool_invocation_executed(
                 call.tool_call,
                 tool_name=shell_tool.name,
             )
-            await gather_with_cancel(
-                hooks.on_tool_start(context_wrapper, agent, shell_tool),
-                (
-                    agent_hooks.on_tool_start(context_wrapper, agent, shell_tool)
-                    if agent_hooks is not None
-                    else _coro.noop_coroutine()
-                ),
-            )
+            await run_tool_start_hooks(hooks, agent_hooks, context_wrapper, agent, shell_tool)
             if call._validate_binding is not None:
                 call._validate_binding()
+            _raise_if_stopped()
             request = ShellCommandRequest(ctx_wrapper=context_wrapper, data=shell_call)
             status: Literal["completed", "failed"] = "completed"
             output_text = ""
@@ -739,6 +732,7 @@ class CustomToolAction:
                 current_invocation=current_item,
             )
             if approval_status is None:
+                _raise_if_stopped()
                 needs_approval_result = await evaluate_needs_approval_setting(
                     custom_tool.runtime_needs_approval(), context_wrapper, tool_input, call_id
                 )
@@ -784,20 +778,15 @@ class CustomToolAction:
                     ),
                 )
 
+            _raise_if_stopped()
             context_wrapper._mark_tool_invocation_executed(
                 call.tool_call,
                 tool_name=custom_tool.name,
             )
-            await gather_with_cancel(
-                hooks.on_tool_start(tool_context, agent, custom_tool),
-                (
-                    agent_hooks.on_tool_start(tool_context, agent, custom_tool)
-                    if agent_hooks is not None
-                    else _coro.noop_coroutine()
-                ),
-            )
+            await run_tool_start_hooks(hooks, agent_hooks, tool_context, agent, custom_tool)
 
             try:
+                _raise_if_stopped()
                 result = custom_tool.on_invoke_tool(tool_context, tool_input)
                 result = await result if inspect.isawaitable(result) else result
                 output_text = cls._normalize_output(result)
@@ -957,6 +946,7 @@ class ApplyPatchAction:
             needs_approval_result = False
             if approval_status is None:
                 for operation in operations:
+                    _raise_if_stopped()
                     needs_approval_result = await evaluate_needs_approval_setting(
                         apply_patch_tool.needs_approval, context_wrapper, operation, call_id
                     )
@@ -1001,18 +991,12 @@ class ApplyPatchAction:
 
             if call._validate_binding is not None:
                 call._validate_binding()
+            _raise_if_stopped()
             context_wrapper._mark_tool_invocation_executed(
                 call.tool_call,
                 tool_name=apply_patch_tool.name,
             )
-            await gather_with_cancel(
-                hooks.on_tool_start(context_wrapper, agent, apply_patch_tool),
-                (
-                    agent_hooks.on_tool_start(context_wrapper, agent, apply_patch_tool)
-                    if agent_hooks is not None
-                    else _coro.noop_coroutine()
-                ),
-            )
+            await run_tool_start_hooks(hooks, agent_hooks, context_wrapper, agent, apply_patch_tool)
 
             if call._validate_binding is not None:
                 call._validate_binding()
@@ -1025,6 +1009,7 @@ class ApplyPatchAction:
                 for operation in operations:
                     if call._validate_binding is not None:
                         call._validate_binding()
+                    _raise_if_stopped()
                     if operation.type == "create_file":
                         result = editor.create_file(operation)
                     elif operation.type == "update_file":

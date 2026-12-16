@@ -21,6 +21,7 @@ from .exceptions import (
     UserError,
     _await_data_redacted_error_boundary,
     _clear_data_redacted_error_traceback,
+    _data_redacted_cancellation_source,
     _detach_data_redacted_error_traceback,
     _is_error_data_redacted,
     _is_tool_local_cancellation,
@@ -119,6 +120,16 @@ from .run_internal.model_provider_lifecycle import (
 )
 from .run_internal.oai_conversation import OpenAIServerConversationTracker
 from .run_internal.prompt_cache_key import PromptCacheKeyResolver
+from .run_internal.run_cancellation import (
+    _cancel_and_drain_turn_tasks,
+    _cleanup_phase,
+    _create_callback_task,
+    _in_run_scope,
+    _independent_runner_scope,
+    _owner_cancelled,
+    _redacted_task_cancellation,
+    _runner_scope,
+)
 from .run_internal.run_grouping import resolve_run_grouping_id
 from .run_internal.run_loop import (
     _safe_redacted_persistence_error,
@@ -223,23 +234,6 @@ def set_default_agent_runner(runner: AgentRunner | None) -> None:
     """
     global DEFAULT_AGENT_RUNNER
     DEFAULT_AGENT_RUNNER = runner if runner is not None else AgentRunner()
-
-
-def _data_redacted_sync_cancellation_source(error: BaseException) -> BaseException | None:
-    """Return the marked task cancellation wrapped by Python 3.10, if any."""
-    if not issubclass(type(error), asyncio.CancelledError):
-        return None
-    try:
-        context = cast(Any, BaseException.__context__).__get__(error, type(error))
-    except BaseException:
-        return None
-    if (
-        context is not None
-        and issubclass(type(context), asyncio.CancelledError)
-        and _is_error_data_redacted(context)
-    ):
-        return cast(BaseException, context)
-    return None
 
 
 def get_default_agent_runner() -> AgentRunner:
@@ -353,19 +347,20 @@ class Runner:
         runner = DEFAULT_AGENT_RUNNER
         redacted_error: BaseException | None = None
         try:
-            return await runner.run(
-                starting_agent,
-                input,
-                context=context,
-                max_turns=max_turns,
-                hooks=hooks,
-                run_config=run_config,
-                error_handlers=error_handlers,
-                previous_response_id=previous_response_id,
-                auto_previous_response_id=auto_previous_response_id,
-                conversation_id=conversation_id,
-                session=session,
-            )
+            async with _runner_scope():
+                return await runner.run(
+                    starting_agent,
+                    input,
+                    context=context,
+                    max_turns=max_turns,
+                    hooks=hooks,
+                    run_config=run_config,
+                    error_handlers=error_handlers,
+                    previous_response_id=previous_response_id,
+                    auto_previous_response_id=auto_previous_response_id,
+                    conversation_id=conversation_id,
+                    session=session,
+                )
         except BaseException as error:
             if not _is_error_data_redacted(error):
                 raise
@@ -628,7 +623,8 @@ class AgentRunner:
                     redacted_error = error
             finally:
                 if owns_model_provider:
-                    await _close_runner_owned_model_provider(run_config.model_provider)
+                    with _cleanup_phase("protected"):
+                        await _close_runner_owned_model_provider(run_config.model_provider)
 
         self = cast(Any, None)
         starting_agent = cast(Any, None)
@@ -1823,7 +1819,7 @@ class AgentRunner:
                                 )
                                 raise
 
-                            model_task = asyncio.create_task(
+                            model_task = _create_callback_task(
                                 preserve_tool_task_cancellation(
                                     run_single_turn(
                                         bindings=current_bindings,
@@ -1856,7 +1852,7 @@ class AgentRunner:
                             )
 
                             if parallel_guardrails:
-                                guardrail_task = asyncio.create_task(
+                                guardrail_task = _create_callback_task(
                                     run_input_guardrails(
                                         starting_agent,
                                         parallel_guardrails,
@@ -1883,13 +1879,14 @@ class AgentRunner:
                                     if not guardrail_task.done() and not input_guardrails_triggered(
                                         _attempt_input_guardrail_results()
                                     ):
-                                        guardrail_task.cancel()
-                                        await asyncio.gather(guardrail_task, return_exceptions=True)
+                                        await _cancel_and_drain_turn_tasks(guardrail_task)
                                         raise
 
-                                    # Tool scheduling can now observe rejection before the
-                                    # guardrail task has finished draining its siblings.
-                                    await asyncio.gather(guardrail_task, return_exceptions=True)
+                                    # Wait for pending guardrail siblings. Gathering a finished
+                                    # task can yield on Python 3.10 and 3.11, letting a stop
+                                    # bypass model teardown.
+                                    if not guardrail_task.done() or not _in_run_scope():
+                                        await asyncio.gather(guardrail_task, return_exceptions=True)
                                     if tool_error_selected:
                                         # Finish the selected tool failure's bounded cleanup.
                                         # A late verdict still rejects admission, but cannot
@@ -1897,13 +1894,9 @@ class AgentRunner:
                                         try:
                                             await model_task
                                         finally:
-                                            if not model_task.done():
-                                                model_task.cancel()
-                                            await asyncio.gather(model_task, return_exceptions=True)
+                                            await _cancel_and_drain_turn_tasks(model_task)
                                     if should_cancel_parallel_model_task_on_input_guardrail_trip():
-                                        if not model_task.done():
-                                            model_task.cancel()
-                                        await asyncio.gather(model_task, return_exceptions=True)
+                                        await _cancel_and_drain_turn_tasks(model_task)
                                     session_input_items_for_persistence = (
                                         await persist_session_items_for_guardrail_trip(
                                             session,
@@ -1935,14 +1928,18 @@ class AgentRunner:
                                             await asyncio.wait((guardrail_task,))
                                     finally:
                                         # Parent cancellation still cancels and drains both tasks.
-                                        for pending_task in (guardrail_task, model_task):
-                                            if not pending_task.done():
-                                                pending_task.cancel()
-                                        await asyncio.gather(
-                                            guardrail_task, model_task, return_exceptions=True
+                                        await _cancel_and_drain_turn_tasks(
+                                            guardrail_task, model_task
                                         )
                                     raise
                             else:
+                                if _in_run_scope():
+                                    # Route the stop through the callback's release policy.
+                                    try:
+                                        await asyncio.wait((model_task,))
+                                    except asyncio.CancelledError:
+                                        await _cancel_and_drain_turn_tasks(model_task)
+                                        raise
                                 turn_result = await model_task
                         else:
                             turn_result = await run_single_turn(
@@ -1976,14 +1973,11 @@ class AgentRunner:
                             error, asyncio.CancelledError
                         ) and not _is_tool_local_cancellation(error):
                             raise
-                        if not partial_tool_results:
-                            if isinstance(error, _ToolTaskCancellation):
-                                raise error.error from None
-                            raise
-                        input_accepted = len(_attempt_input_guardrail_results()) >= len(
-                            all_input_guardrails
-                        ) and not input_guardrails_triggered(_attempt_input_guardrail_results())
-                        if partial_tool_results and input_accepted:
+                        if (
+                            partial_tool_results
+                            and len(_attempt_input_guardrail_results()) >= len(all_input_guardrails)
+                            and not input_guardrails_triggered(_attempt_input_guardrail_results())
+                        ):
                             partial_result = partial_tool_results[0]
                             generated_items.extend(partial_result.new_step_items)
                             session_items.extend(partial_result.new_step_items)
@@ -2023,6 +2017,11 @@ class AgentRunner:
                             except Exception:
                                 logger.warning("Failed to save completed tools after a tool error")
                         if isinstance(error, _ToolTaskCancellation):
+                            # Raising the cancellation here replaces its original exception context.
+                            if _in_run_scope():
+                                redacted = _redacted_task_cancellation(error.error)
+                                if redacted is not None:
+                                    raise redacted from None
                             raise error.error from None
                         raise
                     finally:
@@ -2508,27 +2507,32 @@ class AgentRunner:
                 raise
             finally:
                 try:
-                    await cleanup_models_after_run(tool_use_tracker)
+                    with _cleanup_phase("protected"):
+                        await cleanup_models_after_run(tool_use_tracker)
                     try:
-                        memory_input = _sandbox_memory_input(
-                            memory_input_items_for_persistence=memory_input_items_for_persistence,
-                            original_user_input=original_user_input,
-                            original_input=original_input,
-                        )
-                        if completed_result is not None:
-                            await sandbox_runtime.enqueue_memory_result(
-                                completed_result,
-                                input_override=memory_input,
-                            )
-                        elif run_exception is not None:
-                            current_step = getattr(run_state, "_current_step", None)
-                            await sandbox_runtime.enqueue_memory_payload(
-                                input=memory_input,
-                                new_items=session_items,
-                                final_output=None,
-                                interruptions=approvals_from_step(current_step),
-                                terminal_metadata=terminal_metadata_for_exception(run_exception),
-                            )
+                        with _cleanup_phase("persisting"):
+                            if not _owner_cancelled():
+                                memory_input = _sandbox_memory_input(
+                                    memory_input_items_for_persistence=memory_input_items_for_persistence,
+                                    original_user_input=original_user_input,
+                                    original_input=original_input,
+                                )
+                                if completed_result is not None:
+                                    await sandbox_runtime.enqueue_memory_result(
+                                        completed_result,
+                                        input_override=memory_input,
+                                    )
+                                elif run_exception is not None:
+                                    current_step = getattr(run_state, "_current_step", None)
+                                    await sandbox_runtime.enqueue_memory_payload(
+                                        input=memory_input,
+                                        new_items=session_items,
+                                        final_output=None,
+                                        interruptions=approvals_from_step(current_step),
+                                        terminal_metadata=terminal_metadata_for_exception(
+                                            run_exception
+                                        ),
+                                    )
                     except Exception as error:
                         log_model_and_tool_action_warning(
                             logger, "Failed to enqueue sandbox memory after run", error
@@ -2548,7 +2552,8 @@ class AgentRunner:
                         if completed_result is not None:
                             completed_result._sandbox_session = None
                         try:
-                            await dispose_resolved_computers(run_context=context_wrapper)
+                            with _cleanup_phase("protected"):
+                                await dispose_resolved_computers(run_context=context_wrapper)
                         except Exception as error:
                             log_tool_action_warning(
                                 logger, "Failed to dispose computers after run", error
@@ -2572,12 +2577,13 @@ class AgentRunner:
         redacted_error: BaseException | None = None
         redacted_source: BaseException | None
         try:
-            return self._run_sync_impl(starting_agent, input, **kwargs)
+            with _independent_runner_scope():
+                return self._run_sync_impl(starting_agent, input, **kwargs)
         except BaseException as error:
             if _is_error_data_redacted(error):
                 redacted_source = error
             else:
-                redacted_source = _data_redacted_sync_cancellation_source(error)
+                redacted_source = _data_redacted_cancellation_source(error)
             if redacted_source is None:
                 raise
             if isinstance(redacted_source, asyncio.CancelledError):
@@ -3005,9 +3011,10 @@ class AgentRunner:
                 streamed_result._finalize_run_loop_failure(None)
 
         # Keep the outer task frame inside the boundary so it cannot retain run payloads.
-        streamed_result.run_loop_task = asyncio.create_task(
-            _await_data_redacted_error_boundary(run_loop)
-        )
+        with _independent_runner_scope():
+            streamed_result.run_loop_task = asyncio.create_task(
+                _await_data_redacted_error_boundary(run_loop)
+            )
         if owns_model_provider:
             model_provider = run_config.model_provider
             streamed_result._ensure_model_provider_cleanup_on_completion(

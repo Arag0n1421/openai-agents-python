@@ -45,6 +45,7 @@ from ..tool_guardrails import ToolInputGuardrailResult, ToolOutputGuardrailResul
 from ..util._asyncio_tasks import gather_with_cancel
 from . import tool_execution
 from .agent_bindings import AgentBindings
+from .run_cancellation import _cancel_owned_invocations, _cancel_turn_task, _raise_if_stopped
 from .run_steps import (
     ProcessedResponse,
     ToolRunApplyPatchCall,
@@ -165,6 +166,7 @@ async def execute_mcp_approval_requests(
                     "A Hosted MCP approval callback already ran, but its response was not "
                     "committed. Start a new request instead of retrying the invocation."
                 )
+            _raise_if_stopped()
             context_wrapper._mark_tool_invocation_executed(request_item)
             callback = approval_request.mcp_tool.on_approval_request
             assert callback is not None, "Callback is required for MCP approval requests"
@@ -854,6 +856,7 @@ async def _collect_runs_by_approval(
         needs_approval = True
         if approval_status is None and needs_approval_checker is not None:
             try:
+                _raise_if_stopped()
                 needs_approval = await needs_approval_checker(run)
             except UserError:
                 raise
@@ -1048,7 +1051,7 @@ async def _execute_tool_plan(
             for task in native_tasks:
                 if not task.done():
                     cancelled_native_tasks.add(task)
-                    task.cancel()
+                    _cancel_turn_task(task, sibling_failure=True)
             if on_tool_error_selected is not None:
                 on_tool_error_selected()
 
@@ -1084,6 +1087,8 @@ async def _execute_tool_plan(
         def on_category_failure(error: BaseException) -> None:
             sibling_category_failure.set()
             native_category_failure.set()
+            # Nested plans have their own failure events and can resume before batch teardown.
+            _cancel_owned_invocations()
             if on_tool_error_selected is not None:
                 on_tool_error_selected()
             if isinstance(error, asyncio.CancelledError):

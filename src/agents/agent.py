@@ -44,6 +44,7 @@ from .models.default_models import (
 from .models.interface import Model
 from .prompts import DynamicPromptFunction, Prompt, PromptUtil
 from .run_context import RunContextWrapper, TContext
+from .run_internal.run_cancellation import _raise_if_stopped
 from .strict_schema import ensure_strict_json_schema
 from .tool import (
     FunctionTool,
@@ -252,6 +253,7 @@ class AgentBase(Generic[TContext]):
             attr = handoff_obj.is_enabled
             if isinstance(attr, bool):
                 return attr
+            _raise_if_stopped()
             res = attr(run_context, self)
             if inspect.isawaitable(res):
                 return bool(await res)
@@ -320,6 +322,7 @@ class AgentBase(Generic[TContext]):
             attr = tool.is_enabled
             if isinstance(attr, bool):
                 return attr
+            _raise_if_stopped()
             res = attr(run_context, get_public_agent(self))
             if inspect.isawaitable(res):
                 return bool(await res)
@@ -1109,22 +1112,25 @@ class Agent(AgentBase, Generic[TContext]):
                         raise
                     run_result = run_result_streaming
                 else:
-                    run_result = await Runner.run(
-                        starting_agent=cast(Agent[Any], self),
-                        input=resume_state if resume_state is not None else resolved_input,
-                        # On resume, pass the parent application context so
-                        # resolve_resumed_context can update the nested restored
-                        # wrapper's .context without dropping nested approvals.
-                        context=cast(Any, nested_context),
-                        run_config=resolved_run_config,
-                        max_turns=resolved_max_turns,
-                        hooks=hooks,
-                        previous_response_id=None
-                        if resume_state is not None
-                        else previous_response_id,
-                        conversation_id=None if resume_state is not None else conversation_id,
-                        session=session,
-                    )
+                    from .run_internal.run_cancellation import _agent_tool_run
+
+                    with _agent_tool_run():
+                        run_result = await Runner.run(
+                            starting_agent=cast(Agent[Any], self),
+                            input=resume_state if resume_state is not None else resolved_input,
+                            # On resume, pass the parent application context so
+                            # resolve_resumed_context can update the nested restored
+                            # wrapper's .context without dropping nested approvals.
+                            context=cast(Any, nested_context),
+                            run_config=resolved_run_config,
+                            max_turns=resolved_max_turns,
+                            hooks=hooks,
+                            previous_response_id=None
+                            if resume_state is not None
+                            else previous_response_id,
+                            conversation_id=None if resume_state is not None else conversation_id,
+                            session=session,
+                        )
             assert run_result is not None
 
             # Store the run result by tool call identity so nested interruptions can be read later.

@@ -12,6 +12,11 @@ from ...exceptions import UserError
 from ...items import TResponseInputItem
 from ...logger import log_model_and_tool_action_error
 from ...run_config import RunConfig, SandboxRunConfig
+from ...run_internal.run_cancellation import (
+    _current_owner,
+    _owner_cancelled,
+    _run_with_cancellation,
+)
 from ..capabilities.memory import Memory
 from ..config import MemoryGenerateConfig
 from ..session.base_sandbox_session import BaseSandboxSession
@@ -124,6 +129,8 @@ class SandboxMemoryGenerationManager:
                 return
             self._stopped = True
             try:
+                if _owner_cancelled():
+                    return
                 rollout_files = sorted(set(self._rollout_files_by_rollout_id.values()))
                 if not rollout_files:
                     return
@@ -146,7 +153,14 @@ class SandboxMemoryGenerationManager:
 
     def _ensure_worker(self) -> None:
         if self._worker_task is None or self._worker_task.done():
-            self._worker_task = asyncio.create_task(self._worker())
+            # Publish the stop to the worker before a queued retry can resume ahead of its wrapper.
+            parent = _current_owner()
+            worker = (
+                _run_with_cancellation(self._worker, parent=parent)
+                if parent is not None
+                else self._worker()
+            )
+            self._worker_task = asyncio.create_task(worker)
 
     async def _worker(self) -> None:
         while True:

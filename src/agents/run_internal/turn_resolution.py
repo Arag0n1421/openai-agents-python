@@ -153,6 +153,7 @@ from .items import (
     run_item_to_input_item,
     shell_rejection_item,
 )
+from .run_cancellation import _raise_if_stopped, _start_if_active, _stop_requested
 from .run_steps import (
     NOT_FINAL_OUTPUT,
     NextStepFinalOutput,
@@ -292,6 +293,7 @@ async def _resolve_tool_not_found_message(
     if formatter is None:
         return default_message
 
+    _raise_if_stopped()
     context_wrapper._mark_tool_invocation_executed(tool_call)
     try:
         maybe_message = formatter(
@@ -596,6 +598,7 @@ async def execute_handoffs(
             ]
         )
 
+    _raise_if_stopped()
     actual_handoff = run_handoffs[0]
     with handoff_span(from_agent=public_agent.name) as span_handoff:
         handoff = actual_handoff.handoff
@@ -612,7 +615,7 @@ async def execute_handoffs(
                 context_wrapper, actual_handoff.tool_call.arguments
             )
         except Exception as error:
-            if handoff.failure_error_function is None:
+            if handoff.failure_error_function is None or _stop_requested():
                 raise
             # A failed invocation is not a transfer. Do not run transfer hooks or filters.
             span_handoff.set_error(SpanError(message="Handoff invocation failed", data={}))
@@ -670,13 +673,15 @@ async def execute_handoffs(
             handoff_output_committer(handoff_output, new_agent)
 
         await gather_with_cancel(
-            hooks.on_handoff(
+            _start_if_active(
+                hooks.on_handoff,
                 context=context_wrapper,
                 from_agent=public_agent,
                 to_agent=new_agent,
             ),
             (
-                public_agent.hooks.on_handoff(
+                _start_if_active(
+                    public_agent.hooks.on_handoff,
                     context_wrapper,
                     agent=new_agent,
                     source=public_agent,
@@ -710,6 +715,7 @@ async def execute_handoffs(
         session_step_items: list[RunItem] | None = None
         nested_history_owned_items: list[NestedHistoryOwnedItem] | None = None
         if input_filter is not None or should_nest_history:
+            _raise_if_stopped()
             handoff_input_data = HandoffInputData(
                 input_history=tuple(original_input)
                 if isinstance(original_input, list)
@@ -832,6 +838,7 @@ async def check_for_final_output_from_tools(
                 )
         return ToolsToFinalOutputResult(is_final_output=False, final_output=None)
     elif callable(agent.tool_use_behavior):
+        _raise_if_stopped()
         result = agent.tool_use_behavior(context_wrapper, tool_results)
         if inspect.isawaitable(result):
             result = await result
@@ -1260,6 +1267,7 @@ async def execute_tools_and_side_effects(
                     )
                 if output_schema is not None and not output_schema.is_plain_text():
                     if potential_final_output_text:
+                        _raise_if_stopped()
                         validation_error: ModelBehaviorError | None = None
                         try:
                             final_output = output_schema.validate_json(potential_final_output_text)
@@ -1745,6 +1753,7 @@ async def resolve_interrupted_turn(
         )
         call_id = extract_apply_patch_call_id(run.tool_call)
         for operation in operations:
+            _raise_if_stopped()
             needs_approval = await evaluate_needs_approval_setting(
                 run.apply_patch_tool.needs_approval, context_wrapper, operation, call_id
             )

@@ -20,6 +20,7 @@ from ..result import RunResultStreaming
 from ..run_context import RunContextWrapper, TContext
 from ..tracing import Span, SpanError, guardrail_span
 from ..util import _error_tracing
+from .run_cancellation import _cancel_and_drain_turn_tasks, _create_callback_task, _start_if_active
 from .run_steps import QueueCompleteSentinel
 
 __all__ = [
@@ -258,7 +259,9 @@ async def run_input_guardrails(
         return []
 
     guardrail_tasks = [
-        asyncio.create_task(run_single_input_guardrail(agent, guardrail, input, context))
+        _create_callback_task(
+            _start_if_active(run_single_input_guardrail, agent, guardrail, input, context)
+        )
         for guardrail in guardrails
     ]
 
@@ -277,9 +280,7 @@ async def run_input_guardrails(
                 _reject_input_guardrail_tools(result)
                 for sibling in _unreported_guardrail_results(guardrail_tasks, guardrail_results):
                     record(sibling)
-                for t in guardrail_tasks:
-                    t.cancel()
-                await asyncio.gather(*guardrail_tasks, return_exceptions=True)
+                await _cancel_and_drain_turn_tasks(*guardrail_tasks, redeliver=True)
                 _error_tracing.attach_error_to_current_span(
                     SpanError(
                         message="Guardrail tripwire triggered",
@@ -291,10 +292,7 @@ async def run_input_guardrails(
     except BaseException:
         # On any error (including a guardrail raising or the caller being cancelled),
         # cancel and await siblings so they don't leak past this function's return.
-        for t in guardrail_tasks:
-            if not t.done():
-                t.cancel()
-        await asyncio.gather(*guardrail_tasks, return_exceptions=True)
+        await _cancel_and_drain_turn_tasks(*guardrail_tasks, redeliver=True)
         raise
 
     return guardrail_results
@@ -317,7 +315,9 @@ async def run_output_guardrails(
         return []
 
     guardrail_tasks = [
-        asyncio.create_task(run_single_output_guardrail(guardrail, agent, agent_output, context))
+        _create_callback_task(
+            _start_if_active(run_single_output_guardrail, guardrail, agent, agent_output, context)
+        )
         for guardrail in guardrails
     ]
 
@@ -335,9 +335,7 @@ async def run_output_guardrails(
                 record(result)
                 for sibling in _unreported_guardrail_results(guardrail_tasks, guardrail_results):
                     record(sibling)
-                for t in guardrail_tasks:
-                    t.cancel()
-                await asyncio.gather(*guardrail_tasks, return_exceptions=True)
+                await _cancel_and_drain_turn_tasks(*guardrail_tasks, redeliver=True)
                 _error_tracing.attach_error_to_current_span(
                     SpanError(
                         message="Guardrail tripwire triggered",
@@ -349,10 +347,7 @@ async def run_output_guardrails(
     except BaseException:
         # On any error (including a guardrail raising or the caller being cancelled),
         # cancel and await siblings so they don't leak past this function's return.
-        for t in guardrail_tasks:
-            if not t.done():
-                t.cancel()
-        await asyncio.gather(*guardrail_tasks, return_exceptions=True)
+        await _cancel_and_drain_turn_tasks(*guardrail_tasks, redeliver=True)
         raise
 
     return guardrail_results

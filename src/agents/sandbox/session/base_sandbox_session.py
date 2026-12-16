@@ -3,6 +3,7 @@ import asyncio
 import io
 import shlex
 from collections.abc import Awaitable, Callable, Mapping, Sequence
+from contextlib import nullcontext
 from pathlib import Path, PurePath
 from typing import Literal, NoReturn, TypeVar
 
@@ -15,6 +16,7 @@ from ...run_config import (
     SandboxArchiveLimits,
     SandboxConcurrencyLimits,
 )
+from ...run_internal.run_cancellation import _cleanup_phase, _current_owner
 from .._mount_security import redact_mount_error_data, validate_manifest_mount_credential_boundaries
 from ..apply_patch import PatchFormat, WorkspaceEditor
 from ..entries import BaseEntry
@@ -397,17 +399,24 @@ class BaseSandboxSession(abc.ABC):
             self.state.manifest,
             provider_backend_id=self.state.type,
         )
+        owner = _current_owner()
+        if owner is not None and owner.phase != "persisting":
+            owner = None
         try:
             try:
-                await self._before_stop()
-                await self._persist_snapshot()
+                # Providers can detach the entire process table before awaiting the first job.
+                with _cleanup_phase("protected") if owner is not None else nullcontext():
+                    await self._before_stop()
+                if owner is None or not owner.cancelled:
+                    await self._persist_snapshot()
             except Exception as e:
                 wrapped = self._wrap_stop_error(e)
                 if wrapped is e:
                     raise
                 raise wrapped from e
         finally:
-            await self._after_stop()
+            with _cleanup_phase("protected") if owner is not None else nullcontext():
+                await self._after_stop()
 
     async def _before_stop(self) -> None:
         """Run transient process cleanup before snapshot persistence."""
