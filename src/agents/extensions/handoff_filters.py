@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
+
 from ..handoffs import (
     HandoffInputData,
     default_handoff_history_mapper,
@@ -9,6 +11,7 @@ from ..handoffs import (
 )
 from ..items import (
     HandoffCallItem,
+    InputItem,
     HandoffOutputItem,
     MCPApprovalRequestItem,
     MCPApprovalResponseItem,
@@ -71,16 +74,19 @@ def _remove_tools_from_items(items: tuple[RunItem, ...]) -> tuple[RunItem, ...]:
             or isinstance(item, MCPApprovalRequestItem)
             or isinstance(item, MCPApprovalResponseItem)
             or isinstance(item, ToolApprovalItem)
+            or (
+                isinstance(item, InputItem)
+                and isinstance(item.raw_item, Mapping)
+                and item.raw_item.get("type") in _TOOL_INPUT_TYPES
+            )
         ):
             continue
         filtered_items.append(item)
     return tuple(filtered_items)
 
 
-def _remove_tool_types_from_input(
-    items: tuple[TResponseInputItem, ...],
-) -> tuple[TResponseInputItem, ...]:
-    tool_types = [
+_TOOL_INPUT_TYPES = frozenset(
+    [
         "function_call",
         "function_call_output",
         "computer_call",
@@ -108,11 +114,15 @@ def _remove_tool_types_from_input(
         "program",
         "program_output",
     ]
+)
 
+
+def _remove_tool_types_from_input(
+    items: tuple[TResponseInputItem, ...],
+) -> tuple[TResponseInputItem, ...]:
     filtered_items: list[TResponseInputItem] = []
     for item in items:
-        itype = item.get("type")
-        if itype in tool_types:
+        if isinstance(item, Mapping) and item.get("type") in _TOOL_INPUT_TYPES:
             continue
         filtered_items.append(item)
     return tuple(filtered_items)
